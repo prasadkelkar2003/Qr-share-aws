@@ -1,0 +1,334 @@
+<!DOCTYPE html><!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QR-Share</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <div class="max-w-5xl mx-auto p-6">
+    <header class="flex items-center justify-between border-b border-slate-800 pb-4 mb-6">
+      <div>
+        <h1 class="text-2xl font-bold text-indigo-400">QR-Share</h1>
+        <p class="text-xs text-slate-400">Scan, upload, share — auto-deletes after 8 days</p>
+      </div>
+      <div id="roleBadge" class="hidden px-3 py-1 rounded-full text-xs font-semibold bg-indigo-900 text-indigo-200"></div>
+    </header>
+
+    <!-- STEP 1: OWNER CREATE EVENT -->
+    <section id="createSection" class="bg-slate-900 p-6 rounded-xl border border-slate-800 mb-6">
+      <h2 class="text-lg font-semibold mb-4">1. Owner: Create Party Event</h2>
+      <div class="grid md:grid-cols-3 gap-3 mb-4">
+        <input id="evName" placeholder="Party Name (e.g. DevFest Afterparty)" class="bg-slate-800 px-3 py-2 rounded border border-slate-700" />
+        <input id="evAdminPw" type="password" placeholder="Admin Password" class="bg-slate-800 px-3 py-2 rounded border border-slate-700" />
+        <input id="evGuestPw" type="password" placeholder="Guest Password" class="bg-slate-800 px-3 py-2 rounded border border-slate-700" />
+      </div>
+      <button onclick="createEvent()" class="bg-indigo-600 hover:bg-indigo-500 px-4 py-2 rounded font-medium">Generate Event & QR</button>
+
+      <div id="qrResult" class="hidden mt-6 p-4 bg-slate-800 rounded-lg flex flex-col md:flex-row items-center gap-6">
+        <div id="qrcode" class="bg-white p-3 rounded"></div>
+        <div class="space-y-2 text-sm">
+          <p class="text-emerald-400 font-semibold">Event Created!</p>
+          <p>Event ID: <code id="outEventId" class="text-indigo-300"></code></p>
+          <p>Share Link: <a id="outShareLink" href="#" class="text-indigo-400 underline break-all"></a></p>
+          <p class="text-slate-400 text-xs">Scan this QR with your phone or click the link to enter password.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 2: EVENT LOGIN -->
+    <section id="loginSection" class="hidden bg-slate-900 p-6 rounded-xl border border-slate-800 mb-6 max-w-md mx-auto">
+      <h2 class="text-lg font-semibold mb-1">Enter Event Password</h2>
+      <p class="text-xs text-slate-400 mb-4">Event ID: <span id="loginEventId"></span></p>
+      <input id="loginPw" type="password" placeholder="Admin or Guest password" class="w-full bg-slate-800 px-3 py-2 rounded border border-slate-700 mb-3" />
+      <button onclick="loginEvent()" class="w-full bg-indigo-600 hover:bg-indigo-500 py-2 rounded font-medium">Unlock Gallery</button>
+    </section>
+
+    <!-- STEP 3: GALLERY & UPLOADER -->
+    <section id="gallerySection" class="hidden space-y-6">
+      <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 flex flex-col md:flex-row items-center justify-between gap-4">
+        <div>
+          <h2 id="galleryTitle" class="text-xl font-bold"></h2>
+          <p class="text-xs text-slate-400">Direct presigned upload to MinIO S3 (max 50 files, 15 MB each)</p>
+        </div>
+        <div class="flex items-center gap-3">
+          <input id="fileInput" type="file" multiple accept="image/jpeg,image/png,image/webp,image/heic" class="text-sm text-slate-300" />
+          <button onclick="uploadPhotos()" class="bg-emerald-600 hover:bg-emerald-500 px-4 py-2 rounded font-medium text-sm">Upload</button>
+          <button onclick="loadPhotos()" class="bg-slate-800 hover:bg-slate-700 px-3 py-2 rounded text-sm">Refresh</button>
+        </div>
+      </div>
+
+      <div id="statusMsg" class="text-sm text-indigo-300"></div>
+      <div id="photoGrid" class="grid grid-cols-2 md:grid-cols-4 gap-4"></div>
+    </section>
+  </div>
+
+  <script>
+    const API_BASE = window.location.origin + "/api";
+    const params = new URLSearchParams(window.location.search);
+    let currentEventId = params.get("e") || "";
+    let authToken = "";
+    let userRole = "";
+    const deviceId = localStorage.getItem("qr_device_id") || (() => {
+      const id = crypto.randomUUID();
+      localStorage.setItem("qr_device_id", id);
+      return id;
+    })();
+
+    if (currentEventId) {
+      document.getElementById("createSection").classList.add("hidden");
+      document.getElementById("loginSection").classList.remove("hidden");
+      document.getElementById("loginEventId").textContent = currentEventId;
+    }
+
+    async function createEvent() {
+      const name = document.getElementById("evName").value.trim();
+      const admin_password = document.getElementById("evAdminPw").value;
+      const guest_password = document.getElementById("evGuestPw").value;
+      const res = await fetch(`${API_BASE}/events`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, admin_password, guest_password })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || "Failed to create event");
+
+      const shareUrl = `${window.location.origin}/?e=${data.event_id}`;
+      document.getElementById("outEventId").textContent = data.event_id;
+      const linkEl = document.getElementById("outShareLink");
+      linkEl.href = shareUrl;
+      linkEl.textContent = shareUrl;
+      document.getElementById("qrcode").innerHTML = "";
+      new QRCode(document.getElementById("qrcode"), { text: shareUrl, width: 140, height: 140 });
+      document.getElementById("qrResult").classList.remove("hidden");
+    }
+
+    async function loginEvent() {
+      const password = document.getElementById("loginPw").value;
+      const res = await fetch(`${API_BASE}/events/${currentEventId}/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || "Login failed");
+
+      authToken = data.token;
+      userRole = data.role;
+      document.getElementById("loginSection").classList.add("hidden");
+      document.getElementById("gallerySection").classList.remove("hidden");
+      document.getElementById("galleryTitle").textContent = data.event_name;
+      const badge = document.getElementById("roleBadge");
+      badge.textContent = `Role: ${userRole.toUpperCase()}`;
+      badge.classList.remove("hidden");
+      loadPhotos();
+    }
+
+    async function uploadPhotos() {
+      const files = Array.from(document.getElementById("fileInput").files);
+      if (!files.length) return;
+      const status = document.getElementById("statusMsg");
+      status.textContent = "Requesting presigned S3 upload links...";
+
+      const meta = files.map(f => ({
+        filename: f.name,
+        content_type: f.type || "image/jpeg",
+        size_bytes: f.size
+      }));
+
+      const res = await fetch(`${API_BASE}/events/${currentEventId}/uploads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${authToken}` },
+        body: JSON.stringify({ files: meta })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || "Upload init failed");
+
+      for (let i = 0; i < files.length; i++) {
+        status.textContent = `Uploading ${i + 1}/${files.length} directly to S3...`;
+        await fetch(data.uploads[i].upload_url, {
+          method: "PUT",
+          headers: { "Content-Type": files[i].type || "image/jpeg" },
+          body: files[i]
+        });
+      }
+      status.textContent = "Upload complete!";
+      document.getElementById("fileInput").value = "";
+      loadPhotos();
+    }
+
+    async function loadPhotos() {
+      const res = await fetch(`${API_BASE}/events/${currentEventId}/photos`, {
+        headers: { "Authorization": `Bearer ${authToken}` }
+      });
+      const data = await res.json();
+      const grid = document.getElementById("photoGrid");
+      grid.innerHTML = "";
+
+      data.photos.forEach(p => {
+        const card = document.createElement("div");
+        card.className = "bg-slate-900 rounded-lg overflow-hidden border border-slate-800 flex flex-col";
+        card.innerHTML = `
+          <img src="${p.url}" class="w-full h-44 object-cover" />
+          <div class="p-2 flex items-center justify-between text-xs">
+            <span class="truncate max-w-[110px] text-slate-400">${p.filename}</span>
+            <div class="flex gap-2">
+              <a href="${p.url}" download="${p.filename}" target="_blank" class="text-indigo-400 hover:underline">Save</a>
+              <button onclick="reportPhoto('${p.photo_id}')" class="text-amber-400 hover:underline">Report</button>
+              ${userRole === "admin" ? `<button onclick="deletePhoto('${p.photo_id}')" class="text-rose-400 hover:underline">Del</button>` : ""}
+            </div>
+          </div>
+        `;
+        grid.appendChild(card);
+      });
+    }
+
+    async function reportPhoto(photoId) {
+      const reason = prompt("Reason (inappropriate / unflattering / private / other):", "inappropriate");
+      if (!reason) return;
+      const res = await fetch(`${API_BASE}/events/${currentEventId}/photos/${photoId}/report`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${authToken}` },
+        body: JSON.stringify({ reason, comment: "", device_id: deviceId })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail);
+      alert(`Reported! Photo status: ${data.status} (${data.report_count} reports)`);
+      loadPhotos();
+    }
+
+    async function deletePhoto(photoId) {
+      await fetch(`${API_BASE}/events/${currentEventId}/photos/${photoId}`, {
+        method: "DELETE",
+        headers: { "Authorization": `Bearer ${authToken}` }
+      });
+      loadPhotos();
+    }
+  </script>
+</body>
+</html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QR-Share</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <div class="max-w-5xl mx-auto p-6">
+    <header class="flex items-center justify-between border-b border-slate-800 pb-4 mb-6">
+      <div>
+        <h1 class="text-2xl font-bold text-indigo-400">QR-Share</h1>
+        <p class="text-xs text-slate-400">Scan, upload, share — auto-deletes after 8 days</p>
+      </div>
+      <div id="roleBadge" class="hidden px-3 py-1 rounded-full text-xs font-semibold bg-indigo-900 text-indigo-200"></div>
+    </header>
+
+    <!-- STEP 1: OWNER CREATE EVENT -->
+    <section id="createSection" class="bg-slate-900 p-6 rounded-xl border border-slate-800 mb-6">
+      <h2 class="text-lg font-semibold mb-4">1. Owner: Create Party Event</h2>
+      <div class="grid md:grid-cols-3 gap-3 mb-4">
+        <input id="evName" placeholder="Party Name (e.g. DevFest Afterparty)" class="bg-slate-800 px-3 py-2 rounded border border-slate-700" />
+        <input id="evAdminPw" type="password" placeholder="Admin Password" class="bg-slate-800 px-3 py-2 rounded border border-slate-700" />
+        <input id="evGuestPw" type="password" placeholder="Guest Password" class="bg-slate-800 px-3 py-2 rounded border border-slate-700" />
+      </div>
+      <button onclick="createEvent()" class="bg-indigo-600 hover:bg-indigo-500 px-4 py-2 rounded font-medium">Generate Event & QR</button>
+
+      <div id="qrResult" class="hidden mt-6 p-4 bg-slate-800 rounded-lg flex flex-col md:flex-row items-center gap-6">
+        <div id="qrcode" class="bg-white p-3 rounded"></div>
+        <div class="space-y-2 text-sm">
+          <p class="text-emerald-400 font-semibold">Event Created!</p>
+          <p>Event ID: <code id="outEventId" class="text-indigo-300"></code></p>
+          <p>Share Link: <a id="outShareLink" href="#" class="text-indigo-400 underline break-all"></a></p>
+          <p class="text-slate-400 text-xs">Scan this QR with your phone or click the link to enter password.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 2: EVENT LOGIN -->
+    <section id="loginSection" class="hidden bg-slate-900 p-6 rounded-xl border border-slate-800 mb-6 max-w-md mx-auto">
+      <h2 class="text-lg font-semibold mb-1">Enter Event Password</h2>
+      <p class="text-xs text-slate-400 mb-4">Event ID: <span id="loginEventId"></span></p>
+      <input id="loginPw" type="password" placeholder="Admin or Guest password" class="w-full bg-slate-800 px-3 py-2 rounded border border-slate-700 mb-3" />
+      <button onclick="loginEvent()" class="w-full bg-indigo-600 hover:bg-indigo-500 py-2 rounded font-medium">Unlock Gallery</button>
+    </section>
+
+    <!-- STEP 3: GALLERY & UPLOADER -->
+    <section id="gallerySection" class="hidden space-y-6">
+      <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 flex flex-col md:flex-row items-center justify-between gap-4">
+        <div>
+          <h2 id="galleryTitle" class="text-xl font-bold"></h2>
+          <p class="text-xs text-slate-400">Direct presigned upload to MinIO S3 (max 50 files, 15 MB each)</p>
+        </div>
+        <div class="flex items-center gap-3">
+          <input id="fileInput" type="file" multiple accept="image/jpeg,image/png,image/webp,image/heic" class="text-sm text-slate-300" />
+          <button onclick="uploadPhotos()" class="bg-emerald-600 hover:bg-emerald-500 px-4 py-2 rounded font-medium text-sm">Upload</button>
+          <button onclick="loadPhotos()" class="bg-slate-800 hover:bg-slate-700 px-3 py-2 rounded text-sm">Refresh</button>
+        </div>
+      </div>
+
+      <div id="statusMsg" class="text-sm text-indigo-300"></div>
+      <div id="photoGrid" class="grid grid-cols-2 md:grid-cols-4 gap-4"></div>
+    </section>
+  </div>
+
+  <script>
+    const API_BASE = window.location.origin + "/api";
+    const params = new URLSearchParams(window.location.search);
+    let currentEventId = params.get("e") || "";
+    let authToken = "";
+    let userRole = "";
+    const deviceId = localStorage.getItem("qr_device_id") || (() => {
+      const id = crypto.randomUUID();
+      localStorage.setItem("qr_device_id", id);
+      return id;
+    })();
+
+    if (currentEventId) {
+      document.getElementById("createSection").classList.add("hidden");
+      document.getElementById("loginSection").classList.remove("hidden");
+      document.getElementById("loginEventId").textContent = currentEventId;
+    }
+
+    async function createEvent() {
+      const name = document.getElementById("evName").value.trim();
+      const admin_password = document.getElementById("evAdminPw").value;
+      const guest_password = document.getElementById("evGuestPw").value;
+      const res = await fetch(`${API_BASE}/events`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, admin_password, guest_password })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || "Failed to create event");
+
+      const shareUrl = `${window.location.origin}/?e=${data.event_id}`;
+      document.getElementById("outEventId").textContent = data.event_id;
+      const linkEl = document.getElementById("outShareLink");
+      linkEl.href = shareUrl;
+      linkEl.textContent = shareUrl;
+      document.getElementById("qrcode").innerHTML = "";
+      new QRCode(document.getElementById("qrcode"), { text: shareUrl, width: 140, height: 140 });
+      document.getElementById("qrResult").classList.remove("hidden");
+    }
+
+    async function loginEvent() {
+      const password = document.getElementById("loginPw").value;
+      const res = await fetch(`${API_BASE}/events/${currentEventId}/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || "Login failed");
+
+      authToken = data.token;
+      userRole = data.role;
+      document.getElementById("loginSection").classList.add("hidden");
+      document.getElementById("gallerySection").classList.remove("hidden");
+      document.getElementById("galleryTitle").textContent = data.event_name;
+      const badge = document.getElementById("roleBadge");
+      badge.textContent = `Role: ${userRole.toUpperCase()}`; badge.classList.remove("hidden"); loadPhotos(); }  async function uploadPhotos() { const files = Array.from(document.getElementById("fileInput").files); if (!files.length) return; const status = document.getElementById("statusMsg"); status.textContent = "Requesting presigned S3 upload links...";  const meta = files.map(f => ({ filename: f.name, content_type: f.type \vert{}\vert{} "image/jpeg", size_bytes: f.size }));  const res = await fetch(`${API_BASE}/events
