@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="QR-Share API (Phase 1)")
+app = FastAPI(title="QR-Share API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -18,7 +18,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Environment variables (injected via Kubernetes ConfigMap/Secret)
 JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-in-prod")
 S3_INTERNAL_ENDPOINT = os.getenv("S3_INTERNAL_ENDPOINT", "http://minio:9000")
 S3_PUBLIC_ENDPOINT = os.getenv("S3_PUBLIC_ENDPOINT", "http://localhost:30900")
@@ -26,7 +25,6 @@ S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "minioadmin")
 S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "minioadmin")
 S3_BUCKET = os.getenv("S3_BUCKET", "qrshare-photos")
 
-# Internal S3 client (for bucket checks/listing inside K8s)
 s3_internal = boto3.client(
     "s3",
     endpoint_url=S3_INTERNAL_ENDPOINT,
@@ -36,7 +34,6 @@ s3_internal = boto3.client(
     region_name="us-east-1",
 )
 
-# Public S3 client (signs presigned URLs with the public Killercoda/Cloud URL)
 s3_public = boto3.client(
     "s3",
     endpoint_url=S3_PUBLIC_ENDPOINT,
@@ -46,24 +43,29 @@ s3_public = boto3.client(
     region_name="us-east-1",
 )
 
-# In-memory store for Phase 1 demo (swaps to DynamoDB in Phase 2)
 EVENTS: dict[str, dict] = {}
 PHOTOS: dict[str, list[dict]] = {}
-REPORTS: list[dict] = []
 
 
 @app.on_event("startup")
 def ensure_bucket():
-    try:
-        s3_internal.head_bucket(Bucket=S3_BUCKET)
-    except Exception:
-        s3_internal.create_bucket(Bucket=S3_BUCKET)
+    for _ in range(10):
+        try:
+            s3_internal.head_bucket(Bucket=S3_BUCKET)
+            return
+        except Exception:
+            try:
+                s3_internal.create_bucket(Bucket=S3_BUCKET)
+                return
+            except Exception:
+                time.sleep(2)
 
 
 class CreateEventReq(BaseModel):
-    name: str
-    admin_password: str
-    guest_password: str
+    name: str = Field(min_length=1, max_length=100)
+    admin_password: str = Field(min_length=3, max_length=100)
+    guest_password: str = Field(min_length=3, max_length=100)
+    expected_guests: int = Field(default=10, ge=2, le=5000)
 
 
 class LoginReq(BaseModel):
@@ -73,11 +75,11 @@ class LoginReq(BaseModel):
 class UploadFileSpec(BaseModel):
     filename: str
     content_type: str
-    size_bytes: int = Field(le=15 * 1024 * 1024)  # Max 15 MB per photo
+    size_bytes: int = Field(le=20 * 1024 * 1024)
 
 
 class UploadBatchReq(BaseModel):
-    files: list[UploadFileSpec] = Field(max_length=50)  # Max 50 per batch
+    files: list[UploadFileSpec] = Field(max_length=30)
 
 
 class ReportReq(BaseModel):
@@ -106,20 +108,24 @@ def health():
 
 @app.post("/events")
 def create_event(req: CreateEventReq):
+    if req.admin_password == req.guest_password:
+        raise HTTPException(status_code=400, detail="Admin and Guest passwords must be different")
+
     event_id = uuid.uuid4().hex[:8]
     now = int(time.time())
     EVENTS[event_id] = {
         "event_id": event_id,
-        "name": req.name,
+        "name": req.name.strip(),
         "admin_hash": bcrypt.hashpw(req.admin_password.encode(), bcrypt.gensalt()).decode(),
         "guest_hash": bcrypt.hashpw(req.guest_password.encode(), bcrypt.gensalt()).decode(),
+        "expected_guests": req.expected_guests,
         "created_at": now,
-        "expires_at": now + 8 * 86400,
+        "expires_at": now + 21 * 86400,
     }
     PHOTOS[event_id] = []
     return {
         "event_id": event_id,
-        "name": req.name,
+        "name": req.name.strip(),
         "expires_at": EVENTS[event_id]["expires_at"],
     }
 
@@ -143,7 +149,12 @@ def login(event_id: str, req: LoginReq):
         JWT_SECRET,
         algorithm="HS256",
     )
-    return {"token": token, "role": role, "event_name": event["name"]}
+    return {
+        "token": token,
+        "role": role,
+        "event_name": event["name"],
+        "expected_guests": event["expected_guests"],
+    }
 
 
 @app.post("/events/{event_id}/uploads")
@@ -152,13 +163,17 @@ def get_upload_urls(
     req: UploadBatchReq,
     user: dict = Depends(verify_token),
 ):
+    if event_id not in EVENTS:
+        raise HTTPException(status_code=404, detail="Event not found")
+
     allowed = {"image/jpeg", "image/png", "image/webp", "image/heic"}
     uploads = []
     for f in req.files:
         if f.content_type not in allowed:
             raise HTTPException(status_code=400, detail=f"Unsupported type: {f.content_type}")
         photo_id = uuid.uuid4().hex[:12]
-        key = f"events/{event_id}/original/{photo_id}_{f.filename}"
+        safe_name = f.filename.replace("/", "_")
+        key = f"events/{event_id}/original/{photo_id}_{safe_name}"
         put_url = s3_public.generate_presigned_url(
             "put_object",
             Params={"Bucket": S3_BUCKET, "Key": key, "ContentType": f.content_type},
@@ -166,18 +181,23 @@ def get_upload_urls(
         )
         photo_record = {
             "photo_id": photo_id,
-            "filename": f.filename,
+            "filename": safe_name,
             "key": key,
             "status": "visible",
             "reports": [],
         }
-        PHOTOS[event_id].append(photo_record)
+        PHOTOS[event_id].insert(0, photo_record)
         uploads.append({"photo_id": photo_id, "upload_url": put_url, "key": key})
     return {"uploads": uploads}
 
 
 @app.get("/events/{event_id}/photos")
 def list_photos(event_id: str, user: dict = Depends(verify_token)):
+    event = EVENTS.get(event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+
+    expected_guests = max(event["expected_guests"], 2)
     items = []
     for p in PHOTOS.get(event_id, []):
         if p["status"] == "deleted":
@@ -189,8 +209,17 @@ def list_photos(event_id: str, user: dict = Depends(verify_token)):
             Params={"Bucket": S3_BUCKET, "Key": p["key"]},
             ExpiresIn=3600,
         )
-        items.append({**p, "url": view_url})
-    return {"role": user["role"], "photos": items}
+        report_count = len(p["reports"])
+        report_pct = round((report_count / expected_guests) * 100, 1)
+        items.append({
+            "photo_id": p["photo_id"],
+            "filename": p["filename"],
+            "status": p["status"],
+            "url": view_url,
+            "report_count": report_count if user["role"] == "admin" else None,
+            "report_pct": report_pct if user["role"] == "admin" else None,
+        })
+    return {"role": user["role"], "expected_guests": expected_guests, "photos": items}
 
 
 @app.post("/events/{event_id}/photos/{photo_id}/report")
@@ -200,14 +229,39 @@ def report_photo(
     req: ReportReq,
     user: dict = Depends(verify_token),
 ):
+    event = EVENTS.get(event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+
+    expected_guests = max(event["expected_guests"], 2)
     for p in PHOTOS.get(event_id, []):
         if p["photo_id"] == photo_id:
             if any(r["device_id"] == req.device_id for r in p["reports"]):
                 raise HTTPException(status_code=409, detail="Already reported by this device")
             p["reports"].append({"device_id": req.device_id, "reason": req.reason, "comment": req.comment})
-            if len(p["reports"]) >= 2:
+            count = len(p["reports"])
+            ratio = count / expected_guests
+            if ratio >= 0.50 or count >= max(3, int(expected_guests * 0.5)):
                 p["status"] = "hidden"
-            return {"status": p["status"], "report_count": len(p["reports"])}
+            elif ratio >= 0.30 or count >= 2:
+                p["status"] = "flagged"
+            return {"status": p["status"], "report_count": count}
+    raise HTTPException(status_code=404, detail="Photo not found")
+
+
+@app.post("/events/{event_id}/photos/{photo_id}/restore")
+def restore_photo(
+    event_id: str,
+    photo_id: str,
+    user: dict = Depends(verify_token),
+):
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Only admins can restore photos")
+    for p in PHOTOS.get(event_id, []):
+        if p["photo_id"] == photo_id:
+            p["status"] = "visible"
+            p["reports"] = []
+            return {"restored": photo_id}
     raise HTTPException(status_code=404, detail="Photo not found")
 
 
